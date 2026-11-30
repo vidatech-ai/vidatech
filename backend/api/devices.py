@@ -5,6 +5,7 @@
 
 import logging
 import threading
+import time
 from fastapi import APIRouter, HTTPException, Depends, Request, BackgroundTasks
 from auth.dependencies import require_admin
 from db import get_db
@@ -45,9 +46,15 @@ _router_status_cache = {"clients": [], "status": {}, "updated_at": None}
 _status_lock = threading.Lock()
 
 
+_last_written = {}
+_REFRESH_SECONDS = 60
+
+
 def _sync_devices_from_status(clients, public_ip):
     # Runs in a worker thread after the response is sent.
     # Skips if the previous run is still going, so runs cannot pile up.
+    # Writes a device only when its IP/hostname changed or its last write is
+    # older than _REFRESH_SECONDS, so steady-state pushes cost zero queries.
     if not _status_lock.acquire(blocking=False):
         return
     try:
@@ -58,21 +65,38 @@ def _sync_devices_from_status(clients, public_ip):
                 entries[mac] = client
         if not entries:
             return
-        db = get_db()
-        found = db.table("devices").select("mac_address").in_("mac_address", list(entries.keys())).execute()
-        existing = {(r.get("mac_address") or "").lower() for r in (found.data or [])}
-        new_rows = []
+        now_m = time.monotonic()
+        pub = public_ip or ""
+        for old_mac in [m for m, v in _last_written.items() if now_m - v[3] > 3600]:
+            _last_written.pop(old_mac, None)
+        due = {}
         for mac, client in entries.items():
             ip = client.get("ip") or ""
+            hostname = client.get("hostname") or None
+            prev = _last_written.get(mac)
+            if prev and prev[0] == ip and prev[1] == hostname and prev[2] == pub and now_m - prev[3] < _REFRESH_SECONDS:
+                continue
+            due[mac] = client
+        if not due:
+            return
+        db = get_db()
+        found = db.table("devices").select("mac_address").in_("mac_address", list(due.keys())).execute()
+        existing = {(r.get("mac_address") or "").lower() for r in (found.data or [])}
+        new_rows = []
+        new_keys = []
+        for mac, client in due.items():
+            ip = client.get("ip") or ""
+            hostname = client.get("hostname") or None
             if mac in existing:
                 update_data = {
                     "ip_address": ip,
                     "last_seen_at": utcnow().isoformat(),
-                    "hostname": client.get("hostname") or None,
+                    "hostname": hostname,
                 }
                 if public_ip:
                     update_data["session_token"] = public_ip
                 db.table("devices").update(update_data).eq("mac_address", mac).execute()
+                _last_written[mac] = (ip, hostname, pub, time.monotonic())
             else:
                 new_rows.append({
                     "mac_address": mac,
@@ -81,8 +105,11 @@ def _sync_devices_from_status(clients, public_ip):
                     "last_seen_at": utcnow().isoformat(),
                     "session_token": public_ip if public_ip else None,
                 })
+                new_keys.append((mac, ip, hostname))
         if new_rows:
             db.table("devices").insert(new_rows).execute()
+            for mac, ip, hostname in new_keys:
+                _last_written[mac] = (ip, hostname, pub, time.monotonic())
     except Exception:
         logger.exception("router-status device sync failed")
     finally:

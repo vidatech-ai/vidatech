@@ -170,6 +170,8 @@ async def expired_macs():
     terminated = [s["mac_address"] for s in terminated_result.data if s["mac_address"]] if terminated_result.data else []
     blocked_result = db.table("devices").select("mac_address").eq("status", "blocked").gt("last_seen_at", two_mins_ago).execute()
     blocked = [d["mac_address"] for d in blocked_result.data if d["mac_address"]] if blocked_result.data else []
+    if not (expired or terminated or blocked):
+        return {"macs": []}
     # Never order the router to block a MAC that holds a live, unexpired session
     live_result = db.table("sessions").select("mac_address").eq("status", "active").gt("expires_at", now).execute()
     blocked_all = db.table("devices").select("mac_address").eq("status", "blocked").execute()

@@ -4,6 +4,7 @@
 # =============================================================================
 import logging
 import datetime
+import time
 from fastapi import APIRouter, HTTPException, Depends, Request, status
 from auth.dependencies import require_admin
 from db import get_db
@@ -11,6 +12,10 @@ from utils import utcnow, normalise_phone
 
 logger = logging.getLogger("vidatech.sessions")
 router = APIRouter()
+
+# active-macs reads the blocked list on every router poll; reuse it for a few seconds.
+_BLOCKED_TTL = 15
+_blocked_cache = {"at": -1e9, "set": set()}
 
 
 @router.get("/active")
@@ -145,8 +150,11 @@ async def reconnect_by_phone(phone: str, request: Request, mac: str = None):
 async def active_macs():
     db = get_db()
     now = utcnow().isoformat()
-    blocked_result = db.table("devices").select("mac_address").eq("status", "blocked").execute()
-    blocked = set(d["mac_address"] for d in blocked_result.data if d["mac_address"]) if blocked_result.data else set()
+    if time.monotonic() - _blocked_cache["at"] > _BLOCKED_TTL:
+        blocked_result = db.table("devices").select("mac_address").eq("status", "blocked").execute()
+        _blocked_cache["set"] = set(d["mac_address"] for d in (blocked_result.data or []) if d["mac_address"])
+        _blocked_cache["at"] = time.monotonic()
+    blocked = _blocked_cache["set"]
     result = db.table("sessions").select("mac_address").eq("status", "active").gt("expires_at", now).execute()
     macs = [s["mac_address"] for s in result.data if s["mac_address"] and s["mac_address"] not in blocked]
     return {"macs": macs}
@@ -260,6 +268,7 @@ async def deauth_client(mac_address: str, admin=Depends(require_admin)):
         "termination_reason": "admin_action",
     }).eq("mac_address", mac_address).eq("status", "active").execute()
     db.table("devices").update({"status": "blocked"}).eq("mac_address", mac_address).execute()
+    _blocked_cache["at"] = -1e9
     db.table("audit_logs").insert({
         "actor_id": admin["sub"],
         "actor_role": admin["role"],
